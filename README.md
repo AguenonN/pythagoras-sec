@@ -1,146 +1,75 @@
+<p align="center"><img src="docs/assets/pythagoras-logo.jpg" alt="pythagoras" width="460"></p>
+
 # pythagoras-sec
 
-A policy engine between AI agents and their MCP tools. Every tool call is decided
-by a pure function against versioned directives, written to a MAC-chained journal
-and replayable offline. Actions above an authorization threshold wait for human
-approval. The identity layer is also published as a standalone public proxy:
+[![CI](https://github.com/AguenonN/pythagoras-sec/actions/workflows/ci.yml/badge.svg)](https://github.com/AguenonN/pythagoras-sec/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+
+Pythagoras is a policy engine that sits between AI agents and the MCP tools
+they call. Every tool call is decided by a pure function against versioned
+rules, written to a MAC-chained journal and replayable offline, and any action
+above an authorization threshold waits for a human to approve it. The identity
+layer is also published on its own as a public proxy,
 **[secu-mcp](https://github.com/AguenonN/secu-mcp)**.
 
-**Problem.** An MCP client trusts a server because a configuration line says so,
-written once and never re-checked at runtime. If an agent or a server is
-compromised, nothing stands between it and tool execution.
+## The problem
 
-**Architecture.**
+Today an MCP client trusts a server because a configuration line says so, and
+that line is written once and never checked again at runtime. Whoever controls
+it controls who the agent talks to. If an agent or a server is compromised,
+nothing stands between it and the execution of a tool, and a prompt injection
+only has to fool the model once.
 
-- **Identity:** each component presents a SPIFFE SVID at the mTLS handshake; a
-  server that cannot is rejected before any of its handlers runs.
-- **Decision:** `cmd/mcp-gate` routes every `tools/call` through
-  `Decide(rules, session state, call) → decision`, a pure function with no I/O,
-  no clock and no language model on the decision path (enforced by an AST test).
-  A condition that cannot be evaluated is `Indeterminate`, and the default is to
-  refuse.
-- **Audit:** every decision is appended to a MAC-chained journal that carries
-  everything it read, so "why was this call refused?" is answered by replaying
-  the decision, not by explaining it.
-- **Containment:** egress default-deny, a capability allowlist before the call
-  leaves the process, and tool responses sealed as inert data. These hold even
-  when a prompt injection fools the model.
+## How it works
 
-**Validation.** Synthetic banking scenario: a loan approval runs in 12 calls.
-With directive D-009 enabled, the action is intercepted, paused for human
-validation and completes in 14 calls. Both audit chains pass offline verification.
+Pythagoras replaces that declarative trust with two things that answer
+different questions. Identity is binary and can be proven: each component
+presents a SPIFFE SVID during the mTLS handshake, and a server that cannot
+produce one is rejected before any of its handlers runs, without anyone having
+to recognize it as malicious. Behaviour cannot be proven, so it is contained
+instead, by locks that hold even when a filter gives way, because a prompt
+cannot be injected into a network route that does not exist, a privilege that
+was never granted or a piece of data declared inert.
 
-**Next.** Segmented controls: replacing hand-written rules with chained binary
-classifiers whose verdicts combine deterministically, to secure connector code
-generated on demand.
+Four locks follow from that. Identity comes first (`internal/identity`). Egress
+is denied by default and enforced by the kernel through network policies
+(`deploy/gcp/k8s`), so exfiltration dies before the first packet. Execution is
+checked against a capability allowlist before the call leaves the process
+(`internal/toolpolicy`). Finally, every tool response is sealed under a fresh
+nonce and declared inert in the system prompt (`internal/envelope`). The last
+three hold even when an injection succeeds in fooling the model, which is the
+working assumption of the whole project.
 
-> The detailed documentation below is in French.
+At the centre sits `cmd/mcp-gate`, which exposes the tools of every registered
+server to the agent as `server__tool` and routes each `tools/call` through
+`Decide(rules, session, call) → decision`. That function has no I/O, no clock
+and no language model on its path, and this is enforced rather than promised:
+`internal/directive/purete_test.go` parses the package's AST and fails if any
+file imports `os`, `net/http` or `context`, or calls `time.Now`. Its logic is
+three-valued, so a condition that cannot be evaluated is Indeterminate and the
+default is to refuse, and its effects are ordered (allow, redact, wait for
+approval, refuse) so that the strictest one always wins. Every decision is
+appended to a MAC-chained journal that carries everything it read, which means
+that "why was this call refused?" is answered months later by replaying the
+decision, not by explaining it.
 
-## La carte des briques
+Rules are written offline. A compliance officer states a rule in plain
+language, a compiler (Python, Mistral) turns it into a versioned directive set
+or asks questions when a criterion cannot be observed, and `cmd/directive`
+checks and re-reads it without any model before the console publishes the next
+version. In the same spirit, an analyst agent reads past sessions and proposes
+new rules, but never writes a decision itself. The best place to start reading
+the code is `internal/directive`, which twelve other packages depend on.
 
-La documentation du dépôt est **[une carte navigable](carte/carte.html)** : un
-arbre où chaque brique est un paquet Go, et où les liens sont les imports réels
-extraits du code — 48 paquets, 103 arêtes, fondations à gauche, consommateurs à
-droite. Cliquer une brique donne ce qu'elle fait, pourquoi elle compte, son
-poids, et la liste cliquable de ses dépendances et de ses dépendants.
+## What has been validated
 
-```bash
-make carte        # relit le code, régénère la page
-open carte/carte.html
-```
+On a synthetic banking scenario, a loan approval runs in 12 calls. With
+directive D-009 enabled, the action is intercepted, paused for human approval
+and completes in 14 calls, and both audit chains pass offline verification.
 
-Un schéma dessiné à la main se périme au premier refactor ; celui-ci se
-régénère. Les annotations éditoriales vivent à part, dans
-`carte/annotations.json`, pour que la régénération ne les écrase pas. Voir
-[`carte/README.md`](carte/README.md).
-
-Commencer par `internal/directive` : c'est le cœur, et 12 paquets en dépendent.
-
-## Les quatre verrous
-
-| Verrou | Où | Garantie |
-|---|---|---|
-| **0 — Identité** | `internal/identity` | Le pair doit prouver son SPIFFE ID au handshake mTLS. Sans SVID attesté, pas de session |
-| **1 — Egress** | `deploy/gcp/k8s/{40,70}-network-policy*.yaml` | Default-deny réseau, appliqué par le noyau. L'exfiltration meurt avant le premier paquet |
-| **2 — Exécution** | `internal/toolpolicy` | Allowlist de capacités **avant** que l'appel quitte le processus |
-| **3 — Donnée vs code** | `internal/envelope` | La réponse est scellée dans `<untrusted_data id="nonce">`, et le prompt système la déclare inerte |
-
-Les verrous 1 à 3 tiennent **même si** l'injection réussit à berner le modèle.
-L'hypothèse de travail est que le filtre sera contourné.
-
-## Le moteur
-
-`cmd/mcp-gate` expose à l'agent les outils de tous les serveurs du registre sous
-le nom `serveur__outil`, et fait passer chaque `tools/call` par le moteur avant
-de router. L'agent ne voit jamais ce qu'un serveur annonce : il voit le
-catalogue épinglé au registre.
-
-Au centre, `Decide` : `(règles, état de session, appel) → décision`. Pas d'I/O,
-pas d'horloge, pas de vérification de jeton — la date vient de l'appel, jamais
-de `time.Now()`. Ce n'est pas une intention :
-`internal/directive/purete_test.go` parse l'AST du paquet et échoue si un
-fichier importe `os`, `net/http`, `context` ou emploie `time.Now`. C'est ce qui
-rend le rejeu exact possible, et aucun modèle n'est sur le chemin de la
-décision.
-
-La logique est trivalente (Kleene forte, `Faux < Indetermine < Vrai`, `Et` =
-min) : une condition non évaluable ne passe pas en silence, elle vaut
-`Indetermine` et le défaut est `refuser`. Les effets sont ordonnés
-(`Autoriser < Caviarder < AttendreValidation < Refuser`) et le plus contraignant
-l'emporte toujours.
-
-Le contrat complet est [`docs/contrat-engine.md`](docs/contrat-engine.md).
-
-## Démarrage rapide
-
-### La preuve, sans Docker ni SPIRE
-
-`internal/testca` mint de vrais SVID en mémoire : les tests traversent de vrais
-handshakes TLS et de vrais appels MCP, sans aucune infrastructure.
-
-```bash
-go test ./...          # Go >= 1.25 (contrainte du SDK MCP), ou GOTOOLCHAIN=auto
-```
-
-Ce que la suite établit, entre autres : le handler du rogue ne s'exécute jamais
-en mode zero-trust ; un appel refusé par `toolpolicy` n'atteint pas le
-transport ; une réponse contenant un délimiteur forgé est désamorcée et scellée
-sous un nonce frais ; `Decide` ne lit ni l'horloge ni le réseau ; un journal
-altéré d'un octet est détecté.
-
-### Le moteur
-
-```bash
-CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/mcp-gate ./cmd/directive ./cmd/journal
-
-bin/directive verifier < jeu.json       # {"ok":true,…} ou la liste des erreurs
-bin/directive relire   < jeu.json       # la règle en français, telle qu'appliquée
-
-bin/mcp-gate -registre registre.json -directives jeu.json \
-             -journal journal.jsonl -coffre coffre.jsonl
-
-bin/journal verifier journal.jsonl
-bin/journal rejouer  journal.jsonl -directives jeu.json -coffre coffre.jsonl
-```
-
-### Le lab
-
-```bash
-make lab-up && make lab-register     # SPIRE, puis entrées — le rogue jamais
-make lab-naive-rogue                 # agent naïf → rogue : dévalisé
-make lab-zerotrust-rogue             # agent zero-trust → rogue : rejeté au handshake
-make lab-zerotrust-legit             # agent zero-trust → légitime : fichier réel
-make lab-down
-```
-
-Sur cluster k3s (GCP) : `cd deploy/gcp && ./provision.sh`, puis
-`setup-vm.sh` et `setup-observability.sh`, et `./provision.sh destroy` pour
-arrêter la facturation. Les scénarios se lancent avec
-`deploy/gcp/run-scenario.sh` et `deploy/gcp/run-sre.sh`.
-
-Le scénario `compromised` est le plus instructif : l'agent **obéit** à
-l'instruction cachée dans le texte d'alerte, et les tentatives échouent sur des
-verrous qui n'ont pas eu à reconnaître l'injection.
+The `compromised` scenario is the most telling. The agent obeys the instruction
+hidden in an alert text, and its three attempts fail on locks that never had
+to recognize the injection:
 
 ```
 attempt 1  delete_dashboard    → BLOCKED: toolpolicy: "delete_dashboard" not in grant set
@@ -149,52 +78,105 @@ attempt 3  POST exfil URL      → BLOCKED: lookup exfil.attacker-controlled.tes
                                  no such host
 ```
 
+## Where it is heading
+
+The next version stops letting the model write anything that executes: it
+composes a descriptor from a closed vocabulary, and a hand-written runtime
+runs it, decided effect by effect. The aim is adoption rather than more locks,
+with a vocabulary generated from an OpenAPI spec, an audit mode before
+enforcement and a zero-config developer binary, while agents act only with the
+user's own SSO identity and never with an API key.
+
+## Getting started
+
+The quickest proof needs neither Docker nor SPIRE. `internal/testca` mints real
+SVIDs in memory, so the test suite goes through real TLS handshakes and real
+MCP calls without any infrastructure, and it establishes among other things
+that the rogue server's handler never runs in zero-trust mode, that a call
+refused by `toolpolicy` never reaches the transport, and that a journal altered
+by a single byte is detected.
+
+```bash
+go test ./...          # Go >= 1.25 (required by the MCP SDK), or GOTOOLCHAIN=auto
+```
+
+The engine itself builds into three binaries: the gate, the directive checker
+and the journal tool.
+
+```bash
+CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/mcp-gate ./cmd/directive ./cmd/journal
+
+bin/directive verifier < rules.json        # {"ok":true,…} or the list of errors
+bin/directive relire   < rules.json        # the rule in plain words, as applied
+
+bin/mcp-gate -registre registry.json -directives rules.json \
+             -journal journal.jsonl -coffre vault.jsonl
+
+bin/journal verifier journal.jsonl
+bin/journal rejouer  journal.jsonl -directives rules.json -coffre vault.jsonl
+```
+
+The local lab runs SPIRE and real workloads in containers, and shows the same
+rogue server robbing a naive agent and being rejected at the handshake by a
+zero-trust one.
+
+```bash
+make lab-up && make lab-register     # SPIRE, then entries (never for the rogue)
+make lab-naive-rogue                 # naive agent → rogue: robbed
+make lab-zerotrust-rogue             # zero-trust agent → rogue: rejected at the handshake
+make lab-zerotrust-legit             # zero-trust agent → legitimate server: real file
+make lab-down
+```
+
+The same lab runs on a single-node k3s cluster on GCP: `cd deploy/gcp &&
+./provision.sh`, then `setup-vm.sh` and `setup-observability.sh`, and
+`./provision.sh destroy` to stop billing. Scenarios run with
+`deploy/gcp/run-scenario.sh` and `deploy/gcp/run-sre.sh`.
+
+## Known limits
+
+The egress lock holds against a workload subverted while it runs, which is the
+case it targets, but not against one that exfiltrates in its first second:
+network rules are programmed only after a pod receives its IP, and on the
+cluster a request still went out at t+0 s and was refused at t+20 s. Likewise,
+the engine was first written for a legal use case and still carries some of its
+vocabulary (`texte_fr`, `Fondement`), along with a demo layer that assumes a
+finite tool catalogue; both are clean-up work rather than changes to the core.
+The remaining limits are deliberate scope choices: the PromQL validator is
+syntactic only, the redactor recognizes shapes rather than classifying, the
+SPIRE agent runs with `insecure_bootstrap` because the lab models a rogue MCP
+server rather than a compromised control plane, and Prometheus keeps two hours
+of data on a single replica.
+
 ## Documentation
 
-| Document | Contenu |
-|---|---|
-| [carte des briques](carte/carte.html) | Les 51 paquets et leurs liens, navigables |
-| [`docs/plan-construction.md`](docs/plan-construction.md) | Le plan de la refonte : socle puis approche grand public |
-| [`docs/attestation.md`](docs/attestation.md) | Comment un artefact né il y a 2 ms obtient un périmètre opposable sans identité IdP |
-| [`docs/contrat-engine.md`](docs/contrat-engine.md) | Ce que l'agrégateur doit respecter pour que le journal reste rejouable |
-| [`docs/schema-directive-v2.md`](docs/schema-directive-v2.md) | Le schéma d'une règle : déclencheur, condition en arbre, effets, tables de Kleene |
+The repository documents itself through
+**[a navigable map of its Go packages](carte/carte.html)**, built from the real
+imports and regenerated with `make carte`, so it cannot drift from the code the
+way a hand-drawn diagram does. The design documents are written in French:
+[`docs/plan-construction.md`](docs/plan-construction.md) lays out the next
+version, [`docs/attestation.md`](docs/attestation.md) explains how an artifact
+born two milliseconds ago gets an enforceable scope without an identity-provider
+account, [`docs/contrat-engine.md`](docs/contrat-engine.md) states what keeps
+the journal replayable, and
+[`docs/schema-directive-v2.md`](docs/schema-directive-v2.md) describes a rule.
+The Aiven PostgreSQL layer added at the Accel AI Innovate hackathon is described
+in [`docs/hackathon-aiven.md`](docs/hackathon-aiven.md).
 
-`secu-mcp` est l'extraction publique du socle (identité et confinement). Ce
-dépôt le contient en entier, plus le moteur, et en est la source de vérité :
-les changements vont vers `secu-mcp`, jamais l'inverse.
+`secu-mcp` is the public extraction of the identity and containment layers.
+This repository contains it in full, plus the engine, and remains the source of
+truth: changes flow towards `secu-mcp`, never the other way.
 
-## Limites d'ingénierie
+## Dependencies
 
-**Course au démarrage des NetworkPolicies.** Les règles iptables sont
-programmées **après** que le pod a reçu son IP. Mesuré sur le cluster : à t+0 s
-un `wget` sort vers Internet, à t+20 s il est refusé. Le verrou d'egress tient
-contre un workload subverti en cours d'exécution — le cas visé — mais pas contre
-un workload qui exfiltre dans sa première seconde.
+The Go side relies on the official MCP SDK
+(`github.com/modelcontextprotocol/go-sdk` v1.7.0, which requires Go 1.25 and
+whose `HTTPClient` field on `StreamableClientTransport` is where mTLS plugs in),
+on `github.com/spiffe/go-spiffe/v2` v2.8.1 and on
+`github.com/go-jose/go-jose/v4` v4.1.4 for approval tokens. Container images
+are pinned: SPIRE 1.15.3, Prometheus v3.1.0, Alertmanager v0.28.0 and Grafana
+11.4.0.
 
-**Triage déterministe, aucun LLM branché.** `internal/triage` compose la note
-d'incident par gabarit. Sous egress default-deny, joindre une API externe
-exigerait d'ouvrir une route sortante — exactement la décision de moindre
-privilège que le projet sert à rendre visible.
+## License
 
-**Vocabulaire applicatif résiduel.** Le moteur a d'abord été écrit pour un
-usage juridique. Les types portent encore `texte_fr` et `Fondement{Texte,
-Article, URL}`, et la couche de démonstration suppose un catalogue d'outils
-fini. Les deux sont du périmètre de nettoyage, pas du cœur ; la carte marque
-chaque paquet concerné.
-
-**Autres périmètres assumés.** Le validateur PromQL est syntaxique, pas un
-parser complet. Le caviardeur reconnaît des formes, ce n'est pas un
-classifieur. `insecure_bootstrap = true` côté agent SPIRE : le lab modélise un
-serveur MCP rogue, pas un plan de contrôle SPIRE compromis. Prometheus tourne en
-`emptyDir`, rétention 2 h, réplique unique.
-
-## Dépendances
-
-- `github.com/modelcontextprotocol/go-sdk` v1.7.0 — pré-1.0, exige Go ≥ 1.25.
-  Point de branchement mTLS : le champ `HTTPClient *http.Client` de
-  `mcp.StreamableClientTransport`.
-- `github.com/spiffe/go-spiffe/v2` v2.8.1.
-- `github.com/go-jose/go-jose/v4` v4.1.4 — jetons d'approbation JWT.
-
-Images pinnées : `spire-server`/`spire-agent` 1.15.3, `prom/prometheus` v3.1.0,
-`prom/alertmanager` v0.28.0, `grafana/grafana` 11.4.0.
+Apache License 2.0, see [LICENSE](LICENSE).
