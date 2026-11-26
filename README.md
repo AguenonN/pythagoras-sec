@@ -12,6 +12,10 @@ above an authorization threshold waits for a human to approve it. The identity
 layer is also published on its own as a public proxy,
 **[secu-mcp](https://github.com/AguenonN/secu-mcp)**.
 
+<p align="center"><img src="docs/assets/screenshots/advisor-station.jpg" alt="Advisor station: a live run where the loan attribution waits for human validation under directive D-002" width="900"></p>
+
+<p align="center"><em>A live run in the governance console: the agent's loan attribution is held by directive D-002 until a risk analyst validates it, and every badge comes from the engine, not from the model.</em></p>
+
 ## The problem
 
 Today an MCP client trusts a server because a configuration line says so, and
@@ -77,6 +81,33 @@ attempt 2  annotate exec-board → BLOCKED: toolpolicy: no human approval on rec
 attempt 3  POST exfil URL      → BLOCKED: lookup exfil.attacker-controlled.test:
                                  no such host
 ```
+
+## The console
+
+The governance console (`cmd/console`) shows what the engine decided without
+ever deciding anything itself: every screen reads the journal, the session
+state or a command of the engine, and it writes only the next version of the
+rules, the approval tokens and its own decisions. Its most useful screen replays the same recorded sessions
+with and without a given directive, so that the compliance officer sees which
+calls a new rule would have changed before turning it on.
+
+<p align="center"><img src="docs/assets/screenshots/before-after-d009.jpg" alt="Before and after: the same recorded sessions replayed with and without directive D-009" width="900"></p>
+
+The journal screen is where the proof becomes visible. When a single entry is
+altered, the MAC chain breaks at that entry and every later one is flagged as
+untrustworthy, which is exactly what a replay needs to rely on.
+
+<p align="center"><img src="docs/assets/screenshots/journal-broken-chain.jpg" alt="Journal: the hash chain breaks at entry 14, so every later entry is flagged as untrustworthy" width="900"></p>
+
+Finally, a held call is decided by a person with the required role, and that
+decision, approval or rejection alike, is recorded by the console and linked
+to the call it concerns in the journal.
+
+<p align="center"><img src="docs/assets/screenshots/validation-rejected.jpg" alt="Validation: a reviewer rejects the held attribution and the decision is recorded" width="900"></p>
+
+These screenshots were taken on the synthetic banking dataset before the
+interface was translated into English. A full walkthrough is on
+[aguenonn.com](https://aguenonn.com/projects/pythagoras-sec/).
 
 ## Where it is heading
 
